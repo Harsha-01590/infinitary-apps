@@ -1,0 +1,17 @@
+name: Check Kiro connector
+on:
+  push:
+    branches: [kiro]
+  pull_request:
+    branches: [kiro]
+permissions:
+  contents: read
+jobs:
+  connector:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s integrations/kiro -v
