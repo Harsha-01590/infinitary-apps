@@ -1,24 +1,49 @@
-# Kiro CLI bridge for Infinitary
+# Run Infinitary with Kiro CLI on Ubuntu
 
-This branch adds an optional Linux source launcher. It uses Infinitary's Custom API and a separately supplied gateway controller. No Kiro credentials, API key, gateway runtime or internal tracing configuration are distributed here. Your team must provide the trusted integration kit containing gatewayctl.py and gateway-revision.txt. The kit sets up the upstream https://github.com/robert-mcdermott/kiro-acp-gateway engine. Keep each user's gateway restricted to loopback and use their own approved Kiro login. Kiro's hosted service processes model requests.
+In GitHub select the **kiro** branch and **Code → Download ZIP**. Extract the entire archive. Open a terminal in the folder containing package.json and integrations/. The client uses this copy of Infinitary.
 
-From the fork's kiro branch, review the source before running it. Close the installed app. Set KIRO_KIT_DIR to the absolute path of your trusted kit outside this checkout. For a new user, sign in using kiro-cli login and run the setup command once. Existing users with an already provisioned gateway skip setup.
+## First launch
 
-```bash
-export KIRO_KIT_DIR="$HOME/Downloads/infinitary-kiro-integration"
-python3 integrations/kiro/kiro.py setup
-pnpm install --frozen-lockfile
-python3 integrations/kiro/kiro.py app
-```
-
-The app command starts the local gateway if its port is closed or reuses your active gateway. It uses a persistent separate profile at ~/.local/share/infinitary-kiro-pilot. This is data separation only, not an OS sandbox. In another terminal with the same KIRO_KIT_DIR and working directory, use the following commands.
+Use an Ubuntu desktop session and a normal user account with Git, Python 3.10+, Node.js 24+, the pnpm version declared in package.json, uv and an authorized Kiro CLI with ACP V2 support. The reference environment uses Kiro CLI 3.13.0. Internet access is needed for dependencies, GitHub and the Kiro service. Quit other Infinitary instances and stop any previous gateway on port 8002. Skip login if already signed in.
 
 ```bash
-python3 integrations/kiro/kiro.py models
-python3 integrations/kiro/kiro.py probe --model auto
-python3 integrations/kiro/kiro.py connection
+kiro-cli login
+bash integrations/kiro/start.sh
 ```
 
-Both probes use real requests and may consume credits. Keep the displayed key private. Under Settings → Intelligence use Custom API, Chat Completions, the displayed base URL and key, then Fetch from server. Save and select validated models for First Mate and the crew. An advertised model may fail tool calling. Auto may conceal the resolved model. Use the models command again if access changes.
+The launcher checks prerequisites, fetches [Kiro ACP Gateway](https://github.com/robert-mcdermott/kiro-acp-gateway) at the commit in gateway-revision.txt, installs locked dependencies, generates a local key, starts the gateway and opens the Infinitary development build. Keep this terminal open. The first run can take several minutes.
 
-Optional tracing requires an approved Arize installation and the compatible team controller. Stop the gateway first. Use the attach-arize command, restart, and verify a unique synthetic prompt in your approved project. The detach-arize command followed by a restart restores the untraced agent. No live sessions run in the public workflow. Release sync is controlled externally. Keep the kiro branch machine-managed and propose changes in the integration repository.
+When you see “Gateway ready”, open a second private terminal in the same folder.
+
+```bash
+bash integrations/kiro/start.sh connection
+```
+
+Under **Settings → Intelligence → Custom API**, select **Chat Completions**, use **http://127.0.0.1:8002/v1** and paste the displayed local key. Fetch models. Start with one available model that passes the tool validation. Save, then select this connection for First Mate and the crew difficulty levels you want to use. A saved model list alone cannot prove a task used Kiro. Each user needs their own approved login.
+
+## Verify a task
+
+Send a harmless unique test in Infinitary, for example “Reply with DEMO-4918 and the result of 7 × 8”. Change the number for each test. Confirm a new gateway turn at the same time and the expected response. Try a real tool call in a disposable project with no sensitive data. In the second terminal you can also check advertised models and run a separate streaming tool test, which consumes Kiro usage.
+
+```bash
+bash integrations/kiro/start.sh models
+bash integrations/kiro/start.sh probe --model auto
+```
+
+Use an available model ID in place of auto if needed. If startup fails, check the error, run **kiro-cli whoami**, then run **bash integrations/kiro/start.sh check** while the gateway is stopped. Keep your key private. Quit Infinitary and stop the launcher with Ctrl+C when finished. On later runs use **bash integrations/kiro/start.sh**. Download and extract a fresh ZIP for an upgrade. The separate desktop profile, gateway key, working directory and pinned engine live under **~/.local/share/infinitary-kiro-client/**. Never upload that directory. If the engine revision changes, ask the maintainer to review migration before upgrading.
+
+## Architecture and optional tracing
+
+Infinitary orchestrates tasks and sends Chat Completions requests to the loopback gateway. The gateway authenticates the local key and manages Kiro CLI sessions over ACP. Kiro uses hosted models on the signed-in account. The MCP bridge passes tool requests back to Infinitary, which handles actions according to its permissions and returns results. Relevant prompts and context can leave the computer. Review your data policy and any existing hooks before use.
+
+Arize is optional. Its installer, project credentials and dashboards are separate. After a first run, quit the launcher and use **bash integrations/kiro/start.sh attach-arize** only with an approved compatible local Arize harness and arize-traced agent. Restart and confirm the infi-kiro-traced-mcp agent. Search your Kiro project for a new unique prompt and response. Hooks may export sensitive tool data. Missing token counts, resolved models or credits mean unknown usage. Verify actual charges with the provider. To revert, stop the launcher, run **bash integrations/kiro/start.sh detach-arize** and restart.
+
+The legacy kiro.py launcher remains for maintainers using a separate KIRO_KIT_DIR. The public branch is generated by the release workflow. Report issues to the maintainer instead of editing that branch directly.
+
+### TechnoIdentity Arize integration
+
+Authorized users can download the existing harness and local compatibility patches from the [integration branch](https://github.com/technoidentity/ideas-in-action/tree/infinitary-kiro/infinitary-kiro/arize). This is a private repository. Use its own installation guide, Arize Space ID and API key. Do not copy credentials into this fork. The public launcher includes the adapter and does not require Arize or organization access for inference. After installing the approved harness, complete one gateway run and use attach-arize as described above.
+
+### Upstream releases
+
+The maintainer's automated workflow checks official releases every two hours when enabled, builds and tests each candidate, and writes the release plus this exact integration to the kiro branch. Download the [kiro ZIP](https://github.com/Harsha-01590/infinitary-apps/archive/refs/heads/kiro.zip) for the current published version. For reproducible installs use an individually tested commit or kiro-build tag. Updating the branch does not replace software already installed on a desktop. Normal Kiro and Arize accounts and permissions still apply.
