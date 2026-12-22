@@ -8,10 +8,30 @@ permissions:
   contents: read
 jobs:
   connector:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: python3 -m unittest discover -s integrations/kiro -v
+      - uses: actions/setup-python@v6
+        if: runner.os != 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Test POSIX launcher
+        if: runner.os != 'Windows'
+        run: |
+          python3 -m unittest discover -s integrations/kiro -v
+          for f in integrations/kiro/*.sh; do bash -n "$f"; done
+      - name: Check Windows WSL helper syntax (no Windows gateway or WSL runtime test)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/integrations/kiro/windows-setup.ps1", [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { $errors | Format-List; exit 1 }

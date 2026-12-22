@@ -15,7 +15,15 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 ROOT = Path(__file__).resolve().parent
-DATA = Path.home() / ".local" / "share" / "infinitary-kiro-client"
+def data_dir(platform=None, home=None):
+    platform = sys.platform if platform is None else platform
+    home = Path.home() if home is None else Path(home)
+    if platform == "darwin":
+        return home / "Library" / "Application Support" / "infinitary-kiro-client"
+    return home / ".local" / "share" / "infinitary-kiro-client"
+
+
+DATA = data_dir()
 STATE = DATA / "runtime"
 ENGINE = DATA / "engine"
 CONFIG = STATE / "gateway.json"
