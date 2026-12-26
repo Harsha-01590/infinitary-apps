@@ -6,6 +6,7 @@ import { speakChoice } from "@shared/i18n/start";
 import { parseOfferingKey } from "@shared/modelSlots";
 import { runAntigravityMultiAccount, runComingSoonProviders } from "@shared/providers";
 import type { ComputerSignIns } from "@shared/signIns";
+import { BOARD_RECENT_MS } from "@shared/tasks";
 import { closeInterruptedSetups } from "./accounts/clientSetup";
 import { startHomeAccountCards } from "./accounts/homeAccountCards";
 import { startHomeAccountUpkeep } from "./accounts/homeAccountUpkeep";
@@ -49,12 +50,14 @@ import { HomeImages } from "./image/homeImages";
 import { directionYeses } from "./integrations/directionYeses";
 import { startHomeIntegrations } from "./integrations/homeIntegrations";
 import { startHomeSavedOutsideData } from "./integrations/homeSavedOutsideData";
+import { type KeysReady, keysReadyGate } from "./integrations/keysReady";
 import { startHomeKnowledge } from "./knowledge/homeKnowledge";
 import { SETTINGS_READ_GAP_TICKS } from "./models/accountStore";
 import { startHomeObserve } from "./observe/homeObserve";
 import { CardDrafts } from "./orchestrator/cardDrafts";
 import type { CrewSupervisor } from "./orchestrator/crewSupervisor";
 import type { FirstmateAgent } from "./orchestrator/firstmateAgent";
+import { startHomeAsks } from "./orchestrator/homeAsks";
 import { startHomeAutomation } from "./orchestrator/homeAutomation";
 import { startHomeChangeDelivery } from "./orchestrator/homeChangeDelivery";
 import { startHomeCrew } from "./orchestrator/homeCrew";
@@ -65,6 +68,7 @@ import { startHomeSeat } from "./orchestrator/homeSeat";
 import { openHomeTicker } from "./orchestrator/homeTicker";
 import { OfferAnswers } from "./orchestrator/offerAnswers";
 import { printSlowPass } from "./orchestrator/ticker";
+import { waitingMovesOf } from "./orchestrator/waitingMovesHost";
 import type { TypedWake } from "./orchestrator/wakes";
 import { initOverflowDir } from "./overflow";
 import { appPathsFor } from "./paths";
@@ -74,7 +78,6 @@ import { PanelOutsideData } from "./personal/panelOutsideData";
 import { PersonalStore } from "./personal/personalStore";
 import { standInCatalog } from "./pi/modelRuntime";
 import { PiAuthService } from "./pi/piAuth";
-import { standInProviders } from "./pi/providerAddress";
 import { attachComputerNotices } from "./placed/computerNotices";
 import { startHomeAutomaticPlacement } from "./placed/homeAutomaticPlacement";
 import { startHomeAwake } from "./placed/homeAwake";
@@ -114,9 +117,11 @@ import { readStandIns } from "./standIns";
 import { StartTimings } from "./startTimings";
 import { ActivityStore } from "./storage/activityStore";
 import { type CardResolution, CardStore } from "./storage/cardStore";
-import { assertSavedDataCompatible, openCheckedDatabase } from "./storage/db";
+import { assertSavedDataCompatible, openDatabaseForStart } from "./storage/db";
 import { DecisionStore } from "./storage/decisionStore";
 import { usageReads } from "./storage/homeUsage";
+import { readLiveTasksAhead } from "./storage/liveTasksAhead";
+import { startReadsAhead } from "./storage/startReads";
 import { startHomeTailscale } from "./tailscale/homeTailscale";
 import { CrewLiveText } from "./tasks/crewTranscript";
 import { startHomeCrewRecords } from "./tasks/homeCrewRecords";
@@ -141,6 +146,20 @@ export async function createServices(
   host: HostCapabilities,
   emit: CoreEventSink,
   options: CoreServiceOptions = {},
+): Promise<CoreServices> {
+  const keysReady = keysReadyGate();
+  // A start that fails answers the connection calls waiting on it, so none waits forever.
+  return buildServices(host, emit, options, keysReady).catch((caught: unknown) => {
+    keysReady.end();
+    throw caught;
+  });
+}
+
+async function buildServices(
+  host: HostCapabilities,
+  emit: CoreEventSink,
+  options: CoreServiceOptions,
+  keysReady: KeysReady,
 ): Promise<CoreServices> {
   const startTimings = new StartTimings(undefined, undefined, options.progress);
   const paths = appPathsFor(host.app.userDataDir);
@@ -175,7 +194,6 @@ export async function createServices(
   // Before the first Pi runtime below, so none of them asks the real pi.dev
   // or, on a made-up sign-in, the provider's real address.
   if (standIns.piCatalogUrl) standInCatalog(standIns.piCatalogUrl);
-  standInProviders(standIns.providerOrigin);
   // The person's shell's search path, asked once (a run asked as its code
   // loaded, main/runCommand.ts): every child the core starts runs on it
   // (hostEnv.ts). Awaited below, before anything that can dispatch work.
@@ -218,7 +236,7 @@ export async function createServices(
   const claudeLoginFolders = () => claudeLoginFoldersOf(vault);
   // Checked at the top of this start, before anything could write to it.
   // Optional query index builds run after startCore returns (INF-9443, INF-9464).
-  const db = openCheckedDatabase(paths.userData, undefined, { deferQueryIndexes: true });
+  const db = await openDatabaseForStart(paths.userData);
   startTimings.mark("database-open");
   // The one decision ledger (P6): routing, account and whose-turn sort rows,
   // one writer.
@@ -243,9 +261,8 @@ export async function createServices(
     () => repos,
   );
   const {
-    settings,
+    settingsAndRunbooks,
     pluginRecords,
-    runbooks,
     projectRunbooks,
     projectPanels,
     repos,
@@ -259,6 +276,7 @@ export async function createServices(
     knownHosts,
     startTimings,
   });
+  const { settings, runbooks } = settingsAndRunbooks;
   // The app's own sign-ins and forges where projects live (docs/forge.md).
   // The wait before an act that cannot be taken back, which the copies on
   // other computers follow while they run (docs/devices.md, "Before an act
@@ -274,6 +292,14 @@ export async function createServices(
   });
   startTimings.mark("forges");
   const forgeSignIns = forges.signIns;
+  // Before the project git endpoint opens: until TaskService is built and attached to it, it answers
+  // as if no task had a branch, so nothing slow may wait between the two. A failed read costs only its
+  // head start: the lists read the same rows themselves.
+  await readLiveTasksAhead(db).catch((error: unknown) =>
+    console.warn(`[start] could not read the open tasks ahead: ${String(error)}`),
+  );
+  // Read beside the rest of the start: boot recovery's idle sweep and the first board wait for theirs.
+  const startReads = startReadsAhead(db, Date.now() - BOARD_RECENT_MS);
   const gitRoute = await openHomeProjectGit(host.app, paths, forgeSignIns);
   const forgeFor = forges.forgeFor;
   knownForgeHosts = () => forgeSignIns.knownHosts();
@@ -367,6 +393,7 @@ export async function createServices(
     modelLabel,
     step,
     currentStep: () => passSteps.current(),
+    readAhead: startReads.board,
     broadcastEvent,
     emit,
   });
@@ -493,6 +520,7 @@ export async function createServices(
     fseventsdWatched,
     keepsStable: (deviceId) => saidPolicies.of(deviceId)?.effective.updateChannel === "stable",
     tasks,
+    shellGroups,
     emit,
     broadcastEvent,
     // A computer's Codex and Grok lists are judged by this Mac's rail.
@@ -592,7 +620,7 @@ export async function createServices(
     tasks,
     repos,
     cardStore,
-    board: () => taskProtocol.board(),
+    board: () => taskProtocol.builtBoard(),
     homeName,
   });
   atHome = () => someoneHere.atHome();
@@ -623,7 +651,7 @@ export async function createServices(
     inbox,
     broadcastEvent,
     beforeAct,
-    boardRows: () => taskProtocol.board().tasks,
+    boardRows: () => taskProtocol.builtBoard()?.tasks ?? null,
     later: {
       supervisor: () => supervisor,
       firstmate: () => firstmateForSeat,
@@ -657,6 +685,7 @@ export async function createServices(
     axiBinDir,
     forgeSignIns,
     keys: integrationKeys,
+    keysReady,
     gateway: githubGateway,
     tasks,
     panelOutside,
@@ -882,6 +911,7 @@ export async function createServices(
     vault,
     classifier,
     workspace,
+    gitCreated: gitRoute.endpoint,
     repos,
     crewRecords,
     ...taskReads,
@@ -965,6 +995,7 @@ export async function createServices(
     devices,
     broadcastEvent,
     alwaysOff: () => policy.current().effective.disableSecretsWithoutAsking === true,
+    pageKeys: () => readBrowsers()?.pageKeys,
   });
   secretKeys.attach(secrets);
   // A Google sign-in an earlier version kept in its own file, the keys an
@@ -974,11 +1005,12 @@ export async function createServices(
   void moveDecisionKeys();
   // Each sign-in where projects live keeps its token in Secrets from now on,
   // and one an earlier version kept in its own file moves in at an unpaused
-  // start (`startHomeSignIns` says why a paused one waits); with no native
-  // store there is no Secrets, and each file keeps its own token
-  // (docs/forge.md, "Where a sign-in is kept").
+  // start (`startHomeSignIns` says why a paused one waits). With no native
+  // store each file keeps its own token (docs/forge.md, "Where a sign-in is kept").
   if (host.secrets)
     startHomeSignIns(forgeSignIns, integrationKeys, host.secrets.standbyLock, !!options.paused);
+  // Connection calls and looks made since the panels started waited for this.
+  keysReady.open();
   taskFacts.workPosture = (record) => supervisor.postures.workPosture(record);
   taskFacts.waitFacts = (record) => supervisor.postures.workWaitFacts(record);
   const presentation = startHomeWorkPresentation({
@@ -1009,7 +1041,7 @@ export async function createServices(
   notifier.observe(supervisor.cards.ended.stack());
   // The old name's warning card, once per folder (docs/integrations.md, "The inbox").
   integrationInbox.warnOldNameThrough((card) => supervisor.cards.hostCards.raiseHostCard(card));
-  const { pluginInstaller, removePanel, removeRunbook } = await startHomePlugins({
+  const { pluginInstaller, listings, removePanel, removeRunbook } = await startHomePlugins({
     pluginRecords,
     runbooks,
     projectRunbooks,
@@ -1021,6 +1053,8 @@ export async function createServices(
     personal,
     preferences,
     tasks,
+    ticker,
+    listingsUrl: standIns.listingsUrl,
   });
   startTimings.mark("crew-plugins");
   const { projectContributions, projectSetups, projectChanges, teamQueueLeft } = startHomeProjects({
@@ -1070,9 +1104,10 @@ export async function createServices(
     changed: () => awakeComputers?.refresh(),
   });
   awakeBackgroundMoved = awake.backgroundMoved;
-  const { computers, setup: deviceSetup } = homeDevices.attachCrew({
+  const { computers, deviceSetup, settingPress } = homeDevices.attachCrew({
     supervisor,
     placed,
+    keptRunning,
     repos,
     ticker,
     awake,
@@ -1080,13 +1115,12 @@ export async function createServices(
   awakeComputers = computers;
   sweepAtBoot({ supervisor, workspace, now: ticker.now, version: host.app.version });
   // What a closed task left on disk goes on its owners' clocks (docs/task-retention.md).
-  const keptFiles = startHomeTaskFiles(devices, homeName, supervisor, jobs, {
+  const keptFiles = startHomeTaskFiles(homeDevices, homeName, supervisor, jobs, {
     paths,
     tasks,
     placed,
     workspace,
     leftoverPrograms,
-    workDevices,
     ticker,
     settings,
     outsideReads,
@@ -1199,6 +1233,7 @@ export async function createServices(
     panelMounts,
     projectSetups,
     projectChanges,
+    settingPress,
   });
   firstmateForSeat = firstmate;
   notifyFirstmate = (wake, origin) => firstmate.notifyOp(wake, origin);
@@ -1262,12 +1297,13 @@ export async function createServices(
     work: workDevices,
     notify: (wake) => notifyFirstmate(wake, "scheduled"),
     steer: (taskId, wake) => supervisor.steer.heavyRunQuiet(taskId, wake),
-    steerMemory: (taskId, wake) => supervisor.steer.crewMemory(taskId, wake),
+    steerProgram: (taskId, wake) => supervisor.steer.programEvent(taskId, wake),
     inbox,
     observeDaemon: observeFseventsd,
     workPosture: (record) => supervisor.postures.workPosture(record),
     onHomeMac: (id) => homeDevices.pairing.onThisMac(id),
     broadcast: broadcastEvent,
+    waitingMoves: waitingMovesOf({ tasks, crew: supervisor, automatic: automaticPlacement }),
   });
   // The freeze recorder, in alpha builds only (docs/freeze-recorder.md).
   const freezeRecorder = startHomeFreezeRecorder({
@@ -1278,12 +1314,26 @@ export async function createServices(
     projects: () => repos.list(),
     notify: (wake) => notifyFirstmate(wake, "scheduled"),
     tasks,
+    largestPrograms: homeDevices.largestPrograms,
   });
   holdSeat = (accountId) => firstmate.holdSeatFor(accountId);
   if (!options.paused) {
     scheduler.start(ticker);
     projectFiles.start(ticker);
   }
+  // Your asks (docs/task-board.md, "Your asks"), with the tag waits' reader.
+  const asks = startHomeAsks({
+    tasks,
+    taskProtocol,
+    supervisor,
+    repos,
+    sourceLocation,
+    starter,
+    devices,
+    work: workDevices,
+    ticker,
+    broadcast: broadcastEvent,
+  });
   const savedOutsideData = startHomeSavedOutsideData({
     paths,
     outsideReads,
@@ -1295,6 +1345,7 @@ export async function createServices(
     firstmate,
     supervisor,
     placed,
+    setAside: homeDevices.setAsideWords(ticker.now),
     scheduleStore,
     inbox,
     ticker,
@@ -1346,6 +1397,7 @@ export async function createServices(
         jobs: jobEnds,
         supervisor,
         inbox,
+        sweepRead: startReads.sweep,
         now: ticker.now,
         broadcastEvent,
       });
@@ -1531,10 +1583,13 @@ export async function createServices(
       return usageRoutes.stop(() => usage.usageReporter.stop().then(() => org.telemetry.stop()));
     },
     stopWorkPresentation: () => workPresentation.dispose(),
+    stopStartReads: startReads.stop,
     stopGitRoute: () => gitRoute.close(),
     supervisor,
     tasks,
     taskProtocol,
+    askBoard: asks.board,
+    stopAsks: asks.stop,
     firstmate,
     firstRun: firstLaunch.firstRun,
     localOrchestrator,
@@ -1555,6 +1610,7 @@ export async function createServices(
     personal,
     removePanel,
     removeRunbook,
+    listings,
     panelMounts,
     get browsers() {
       return readBrowsers();
@@ -1568,6 +1624,7 @@ export async function createServices(
     projectSetups,
     projectContributions,
     projectChanges,
+    settingPress,
     teamQueueLeft,
     batches,
     workspace,
@@ -1598,8 +1655,7 @@ export async function createServices(
     calls,
     images,
     forgeChanges: forges.changes,
-    forgeProjects: forges.projects,
-    forgeProjectsListed: forges.projectsListed,
+    homeForges: forges,
     forgeAccountToAdd: forges.accountToAdd,
     broadcastEvent,
     activityRun: eventSeam.activityRun,
@@ -1611,8 +1667,7 @@ export async function createServices(
       return antigravity.opened();
     },
     checkModels: checkAccount,
-    settings,
-    runbooks,
+    ...settingsAndRunbooks,
     preferences,
     sharing,
     reports: new OutputReports(sharing, {
